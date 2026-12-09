@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import csv
+import json
 import sys
 from pathlib import Path
 
@@ -15,9 +16,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from prereg_quant import (  # noqa: E402
+    LintFinding,
+    LintReport,
     PreRegLedger,
     PreRegSpec,
     PropRules,
+    RULE_SEVERITY,
+    __version__,
     canonical_json,
     causal_latency_check,
     clock_alignment_scan,
@@ -25,12 +30,16 @@ from prereg_quant import (  # noqa: E402
     fill_shift_sensitivity,
     hansen_spa,
     harvey_liu_threshold,
+    lint_file,
+    lint_path,
+    lint_source,
     lock_spec,
     simulate_prop_lifecycle,
     simulate_stage,
     static_vs_dynamic_decomposition,
     stationary_bootstrap_indices,
 )
+from prereg_quant.cli import main as cli_main  # noqa: E402
 
 
 # --------------------------------------------------------------------------- lock & ledger tests
@@ -406,3 +415,254 @@ def test_prop_mc_trail_lock_at_initial_behavior() -> None:
     assert res_unlocked.p_bust == 1.0
     assert res_locked.p_bust == 0.0
     assert res_locked.p_pass == 1.0
+
+
+# --------------------------------------------------------------------------- linter & CLI tests
+
+
+def test_package_version_and_linter_exports() -> None:
+    assert __version__ == "0.2.0"
+    assert set(RULE_SEVERITY) >= {
+        "SHIFT1_LATENCY_RISK",
+        "PNL_CLIP_TRAP",
+        "EXCHANGE_CAL_MISSING_START",
+        "HOLDOUT_DATE_LITERAL",
+        "SECRET_LEAK",
+    }
+    assert callable(lint_source)
+    assert callable(lint_file)
+    assert callable(lint_path)
+
+
+def test_linter_shift1_latency_risk_tp_and_tn() -> None:
+    tp_src = (
+        "pnl = signal.shift(1) * returns\n"
+        "net = weight.shift().mul(ret)\n"
+        "exposure *= pos.shift(periods=1)\n"
+    )
+    tp_findings = [f for f in lint_source(tp_src) if f.rule == "SHIFT1_LATENCY_RISK"]
+    assert len(tp_findings) == 3
+    assert all(f.severity == "WARNING" for f in tp_findings)
+
+    tn_src = (
+        "pnl_ok = signal.shift(1) * returns  # latency-ok\n"
+        "pnl_causal = signal.shift(2) * returns\n"
+        "scaled_vol = volume.shift(1) * 2.0\n"
+    )
+    tn_findings = [f for f in lint_source(tn_src) if f.rule == "SHIFT1_LATENCY_RISK"]
+    assert tn_findings == []
+
+
+def test_linter_pnl_clip_trap_tp_and_tn() -> None:
+    tp_src = (
+        "import numpy as np\n"
+        "clean_pnl = pnl.clip(-0.05, 0.05)\n"
+        "capped = np.clip(r_net, -2.0, 2.0)\n"
+        "eq = df['equity'].clip(lower=0.0)\n"
+        "gross = np.clip(a=r_gross, a_min=-1.0, a_max=1.0)\n"
+    )
+    tp_findings = [f for f in lint_source(tp_src) if f.rule == "PNL_CLIP_TRAP"]
+    assert len(tp_findings) == 4
+    assert all(f.severity == "ERROR" for f in tp_findings)
+
+    tn_src = (
+        "import numpy as np\n"
+        "zscore = raw_signal.clip(-3.0, 3.0)\n"
+        "weights = np.clip(alpha_score, -1.0, 1.0)\n"
+    )
+    tn_findings = [f for f in lint_source(tn_src) if f.rule == "PNL_CLIP_TRAP"]
+    assert tn_findings == []
+
+
+def test_linter_exchange_cal_missing_start_tp_and_tn() -> None:
+    tp_chained = (
+        "import exchange_calendars as xcals\n"
+        "sessions = xcals.get_calendar('XNYS').sessions_in_range('2010-01-01', '2020-12-31')\n"
+    )
+    f_chained = [f for f in lint_source(tp_chained) if f.rule == "EXCHANGE_CAL_MISSING_START"]
+    assert len(f_chained) == 1
+    assert f_chained[0].severity == "ERROR"
+
+    tp_var = (
+        "from exchange_calendars import get_calendar\n"
+        "cal = get_calendar('XNYS')\n"
+        "sched = cal.schedule('2010-01-01', '2020-12-31')\n"
+    )
+    f_var = [f for f in lint_source(tp_var) if f.rule == "EXCHANGE_CAL_MISSING_START"]
+    assert len(f_var) == 2
+
+    tp_method_no_start = (
+        "import exchange_calendars as xcals\n"
+        "cal = xcals.get_calendar('XNYS', start='2000-01-01')\n"
+        "s = cal.sessions_in_range()\n"
+    )
+    f_no_start = [f for f in lint_source(tp_method_no_start) if f.rule == "EXCHANGE_CAL_MISSING_START"]
+    assert len(f_no_start) == 1
+
+    tn_src = (
+        "import exchange_calendars as xcals\n"
+        "cal = xcals.get_calendar('XNYS', start='2000-01-01')\n"
+        "sessions = cal.sessions_in_range('2010-01-01', '2020-12-31')\n"
+        "sched = cal.schedule(start='2010-01-01', end='2020-12-31')\n"
+    )
+    assert [f for f in lint_source(tn_src) if f.rule == "EXCHANGE_CAL_MISSING_START"] == []
+
+
+def test_linter_holdout_date_literal_tp_and_tn() -> None:
+    tp_src = (
+        "DISCOVERY_END = '2020-12-31'\n"
+        "PEEK_START = '2022-01-01'\n"
+        "PEEK_END = '2025-06-30'\n"
+    )
+    tp_findings = [f for f in lint_source(tp_src) if f.rule == "HOLDOUT_DATE_LITERAL"]
+    assert len(tp_findings) == 2
+    assert all(f.severity == "WARNING" for f in tp_findings)
+
+    tn_discovery = "START = '2010-01-01'\nEND = '2020-12-31'\n"
+    assert [f for f in lint_source(tn_discovery) if f.rule == "HOLDOUT_DATE_LITERAL"] == []
+
+    tn_sealed = "HOLDOUT_START = '2021-01-01'  # holdout-sealed\n"
+    assert [f for f in lint_source(tn_sealed) if f.rule == "HOLDOUT_DATE_LITERAL"] == []
+
+    tn_confirm = "confirm_lock('abc123')\nHOLDOUT_START = '2023-03-15'\n"
+    assert [f for f in lint_source(tn_confirm) if f.rule == "HOLDOUT_DATE_LITERAL"] == []
+
+    tn_docstring = '"""Example window 2021-01-01 to 2025-12-31."""\nX = 1\n'
+    assert [f for f in lint_source(tn_docstring) if f.rule == "HOLDOUT_DATE_LITERAL"] == []
+
+
+def test_linter_secret_leak_tp_and_tn() -> None:
+    # Assemble synthetic token patterns dynamically so this test file contains zero credential literals
+    fake_api = "sk-" + "AbCdEfGh1234567890"
+    fake_gh = "ghp_" + "A1b2C3d4E5f6G7h8I9j0"
+    fake_aws = "AKIA" + "0123456789ABCDEF"
+    fake_tg = "123456789" + ":" + "A" * 35
+
+    tp_src = (
+        f"OPENAI = '{fake_api}'\n"
+        f"GH = '{fake_gh}'\n"
+        f"AWS = '{fake_aws}'\n"
+        f"TG = '{fake_tg}'\n"
+    )
+    tp_findings = [f for f in lint_source(tp_src) if f.rule == "SECRET_LEAK"]
+    assert len(tp_findings) == 4
+    assert all(f.severity == "ERROR" for f in tp_findings)
+
+    tn_src = (
+        "import os\n"
+        "api_key = os.environ.get('API_KEY', '')\n"
+        "token_label = 'risk-adjusted-sharpe-score'\n"
+    )
+    assert [f for f in lint_source(tn_src) if f.rule == "SECRET_LEAK"] == []
+
+
+def test_linter_syntax_error_and_directory_scan(tmp_path: Path) -> None:
+    (tmp_path / "clean.py").write_text("x = 1 + 2\n", encoding="utf-8", newline="\n")
+    (tmp_path / "broken.py").write_text("def bad(:\n    pass\n", encoding="utf-8", newline="\n")
+    report = lint_path(tmp_path, strict=True)
+    assert isinstance(report, LintReport)
+    assert report.files_scanned == 2
+    assert report.ok is False
+    assert report.n_errors == 1
+    assert report.findings[0].rule == "SYNTAX_ERROR"
+    assert isinstance(report.findings[0], LintFinding)
+
+
+def test_cli_lint_exit_codes_and_json_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    clean_file = tmp_path / "clean_strat.py"
+    clean_file.write_text("pnl = signal.shift(2) * returns\n", encoding="utf-8", newline="\n")
+
+    warn_file = tmp_path / "warn_strat.py"
+    warn_file.write_text("pnl = signal.shift(1) * returns\n", encoding="utf-8", newline="\n")
+
+    err_file = tmp_path / "err_strat.py"
+    err_file.write_text("clipped = pnl.clip(-0.02, 0.02)\n", encoding="utf-8", newline="\n")
+
+    # Clean file -> exit 0 in strict mode
+    rc_clean = cli_main(["lint", str(clean_file), "--strict"])
+    assert rc_clean == 0
+    assert "PASS" in capsys.readouterr().out
+
+    # Warning-only file -> exit 0 normally, exit 1 under --strict
+    rc_warn_loose = cli_main(["lint", str(warn_file)])
+    assert rc_warn_loose == 0
+    capsys.readouterr()
+
+    rc_warn_strict = cli_main(["lint", str(warn_file), "--strict", "--json"])
+    assert rc_warn_strict == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["strict"] is True
+    assert payload["counts"] == {"total": 1, "errors": 0, "warnings": 1}
+    assert payload["findings"][0]["rule"] == "SHIFT1_LATENCY_RISK"
+
+    # Error file -> exit 1 even without --strict
+    rc_err = cli_main(["lint", str(err_file), "--json"])
+    assert rc_err == 1
+    err_payload = json.loads(capsys.readouterr().out)
+    assert err_payload["counts"]["errors"] == 1
+    assert err_payload["findings"][0]["rule"] == "PNL_CLIP_TRAP"
+
+    # Missing path -> exit 2
+    rc_missing = cli_main(["lint", str(tmp_path / "does_not_exist.py")])
+    assert rc_missing == 2
+    capsys.readouterr()
+
+
+def test_cli_verify_ledger_jsonl_json_and_tamper(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    ledger = PreRegLedger()
+    ledger.register_family("FAM_CLI_01", {"cells": [{"k": 5}]}, timestamp_utc="2026-01-01T00:00:00Z")  # holdout-sealed
+    ledger.seal_holdout(
+        "FAM_CLI_01",
+        "2021-01-01",
+        "2025-12-31",
+        "sha256:feedface",
+        timestamp_utc="2026-01-01T00:01:00Z",  # holdout-sealed
+    )
+    ledger.record_evaluation("FAM_CLI_01", "DISCOVERY", {"spa_z1": 1.85}, timestamp_utc="2026-01-01T00:02:00Z")  # holdout-sealed
+
+    # 1. JSONL format written by PreRegLedger.save()
+    jsonl_path = ledger.save(tmp_path / "ledger.jsonl")
+    rc_ok = cli_main(["verify-ledger", str(jsonl_path)])
+    assert rc_ok == 0
+    assert "OK: verified 3 ledger entries" in capsys.readouterr().out
+
+    # 2. Standard JSON array format (.json) with --json output
+    json_path = tmp_path / "ledger.json"
+    json_path.write_text(
+        json.dumps([e.to_dict() for e in ledger.entries], indent=2) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    rc_json = cli_main(["verify-ledger", str(json_path), "--json"])
+    assert rc_json == 0
+    ver_payload = json.loads(capsys.readouterr().out)
+    assert ver_payload["ok"] is True
+    assert ver_payload["n_entries"] == 3
+    assert ver_payload["head_hash"] == ledger.head_hash
+    assert ver_payload["errors"] == []
+
+    # 3. Tampered ledger -> exit 1
+    tampered_path = tmp_path / "tampered.json"
+    tampered_path.write_text(
+        json_path.read_text(encoding="utf-8").replace("1.85", "4.20"),
+        encoding="utf-8",
+        newline="\n",
+    )
+    rc_bad = cli_main(["verify-ledger", str(tampered_path), "--json"])
+    assert rc_bad == 1
+    bad_payload = json.loads(capsys.readouterr().out)
+    assert bad_payload["ok"] is False
+    assert any("tamper" in err for err in bad_payload["errors"])
+
+
+def test_cli_verify_ledger_missing_and_malformed(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    rc_missing = cli_main(["verify-ledger", str(tmp_path / "missing.json")])
+    assert rc_missing == 2
+    capsys.readouterr()
+
+    malformed = tmp_path / "bad.json"
+    malformed.write_text("{not valid json\n", encoding="utf-8", newline="\n")
+    rc_malformed = cli_main(["verify-ledger", str(malformed)])
+    assert rc_malformed == 1
+    capsys.readouterr()

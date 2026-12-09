@@ -122,14 +122,3 @@ Today we are releasing two open artifacts from this work:
 - **`EvalOS` (Zero-Build Interactive Monte Carlo Risk Engine):** A dark-terminal browser simulator for testing asymmetric eval/funded sizing, EOD-trailing vs. static drawdown rails, consistency caps, and `p50`/`p95` block-bootstrap drawdown distributions.
 
 Run your next AI-discovered strategy through a pre-registered lock and a block bootstrap before you trust a single Sharpe ratio. The market is already an adversarial falsification engine—it is much cheaper to build one on your laptop first.
----
-
-## Reproducing the Data & Open Artifacts
-
-- **Repository (`prereg-quant`, MIT License):** [github.com/kaloyan052/prereg-quant](https://github.com/kaloyan052/prereg-quant)
-- **Anonymized 180-Family Dataset:** [`data/deathdiag_180_anonymized.csv`](../data/deathdiag_180_anonymized.csv)
-- **Interactive Prop Monte Carlo Engine (`EvalOS`):** [kaloyan052.github.io/evalos](https://kaloyan052.github.io/evalos/)
-
-![Death Taxonomy Across 180 Strategy Families](../assets/death_taxonomy_180.png)
-
-![Prop-Firm MC Drawdown vs Backtest](../assets/mc_drawdown_vs_backtest.png)

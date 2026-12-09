@@ -14,6 +14,14 @@ from prereg_quant.gates import (
     static_vs_dynamic_decomposition,
     stationary_bootstrap_indices,
 )
+from prereg_quant.linter import (
+    RULE_SEVERITY,
+    LintFinding,
+    LintReport,
+    lint_file,
+    lint_path,
+    lint_source,
+)
 from prereg_quant.lock import (
     LedgerEntry,
     LedgerVerification,
@@ -33,7 +41,7 @@ from prereg_quant.prop_mc import (
     simulate_stage,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -45,9 +53,12 @@ __all__ = [
     "LedgerEntry",
     "LedgerVerification",
     "LifecycleResult",
+    "LintFinding",
+    "LintReport",
     "PreRegLedger",
     "PreRegSpec",
     "PropRules",
+    "RULE_SEVERITY",
     "SPAResult",
     "StageResult",
     "canonical_json",
@@ -57,6 +68,9 @@ __all__ = [
     "fill_shift_sensitivity",
     "hansen_spa",
     "harvey_liu_threshold",
+    "lint_file",
+    "lint_path",
+    "lint_source",
     "lock_spec",
     "sha256_hex",
     "simulate_prop_lifecycle",

@@ -1,0 +1,41 @@
+# Copy this file to .github/workflows/prereg-guard.yml in your own quant research repo
+# to enforce static anti-leakage checks and PreRegLedger hash-chain verification on every PR.
+name: PreReg Anti-Leakage Guard
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  prereg-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout research repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install prereg-quant
+        run: |
+          python -m pip install --upgrade pip
+          pip install "git+https://github.com/kaloyan052/prereg-quant.git"
+
+      - name: Lint research & strategy code (strict mode)
+        # Update "strategies" to your research directory (e.g., "src", "research", or ".")
+        run: prereg-quant lint strategies --strict
+
+      - name: Verify pre-registration audit ledger (optional)
+        # Set LEDGER_PATH to your PreRegLedger JSON/JSONL file if present
+        env:
+          LEDGER_PATH: prereg/ledger.jsonl
+        run: |
+          if [ -f "$LEDGER_PATH" ]; then
+            prereg-quant verify-ledger "$LEDGER_PATH"
+          else
+            echo "No ledger file found at $LEDGER_PATH; skipping hash-chain check."
+          fi

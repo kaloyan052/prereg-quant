@@ -1,23 +1,23 @@
 # `prereg-quant`
 
-**Pre-registered quantitative strategy falsification, anti-leakage execution gates, and prop-firm block-bootstrap Monte Carlo simulator.**
+**Pre-registered quantitative strategy falsification, static anti-leakage AST linter, and prop-firm block-bootstrap Monte Carlo simulator.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
+[![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-green.svg)](pyproject.toml)
 
-Most quantitative backtests fail out of sample not because the statistical bar is too high, but because researchers silently mine until noise looks like alpha—via unlogged holdout peeks, timestamp/timezone mismatches, `shift(1)` zero-latency illusions, static market-beta disguised as timing skill, and deterministic drawdown curves that ignore trailing prop-firm rules.
+Most quantitative backtests fail out of sample not because the statistical bar is too high, but because researchers silently mine until noise looks like alpha—via unlogged holdout peeks, timestamp/timezone mismatches, `shift(1)` zero-latency illusions, PnL clipping, static market-beta disguised as timing skill, and deterministic drawdown curves that ignore trailing prop-firm rules.
 
-`prereg-quant` is a standalone, dependency-light (`numpy` + `scipy`) Python toolkit built around an empirical falsification archive of **180 quantitative strategy families**.
+`prereg-quant` is a standalone, dependency-light (`numpy` + `scipy`, with a stdlib-only AST linter & CLI) Python toolkit built around an empirical falsification archive of **180 quantitative strategy families**.
 
-- **Forensic Essay (180 Families):** [Why 99% of Quantitative Strategies and AI Trading Agents Fail](docs/FORENSIC_BENCHMARK_180_FAMILIES.md)
-- **Interactive Web Simulator (`EvalOS`):** [kaloyan052.github.io/evalos](https://kaloyan052.github.io/evalos/)
-
+- **Forensic Benchmark Essay:** [Why 99% of Quantitative Strategies and AI Trading Agents Fail (180-Family Audit)](docs/FORENSIC_BENCHMARK_180_FAMILIES.md)
+- **Live Interactive Prop-Firm Simulator:** [EvalOS — Zero-Build Monte Carlo Risk Engine](https://kaloyan052.github.io/evalos/)
 
 ---
 
 ## Why 180 Strategy Families Failed (`data/deathdiag_180_anonymized.csv`)
 
-In an internal multi-year falsification audit across **180 strategy families** (`101` independently audited second-edge families, `12` baseline variants, and `67` unaudited miner runs):
+In an internal multi-year falsification audit across **180 strategy families** (`101` independently audited second-edge families, `12` baseline variants, and `67` unaudited miner runs)—full write-up in [`docs/FORENSIC_BENCHMARK_180_FAMILIES.md`](docs/FORENSIC_BENCHMARK_180_FAMILIES.md):
 
 ![Death Taxonomy Across 180 Strategy Families](assets/death_taxonomy_180.png)
 
@@ -43,13 +43,20 @@ Key empirical takeaways:
 prereg_quant/
 ├── lock.py      # SHA-256 spec lock, canonical JSON, append-only hash-chained PreRegLedger & holdout seal/unlock audit
 ├── gates.py     # Stationary block bootstrap, Hansen SPA (2005), Harvey-Liu thresholds, clock scan, shift(1) vs shift(2), static/dynamic decomposition
-└── prop_mc.py   # Block-bootstrap Evaluation + Funded-to-First-Payout simulator (STATIC & EOD_TRAILING, daily limit, consistency cap, fee/$1K max DD)
+├── prop_mc.py   # Block-bootstrap Evaluation + Funded-to-First-Payout simulator (STATIC & EOD_TRAILING, daily limit, consistency cap, fee/$1K max DD)
+├── linter.py    # Stdlib-only AST + regex static anti-leakage analyzer (5 rules + syntax check)
+└── cli.py       # CLI entrypoint (`prereg-quant lint` & `prereg-quant verify-ledger`)
+.github/workflows/
+├── ci.yml                        # Python 3.10 & 3.12 pytest + strict AST lint CI
+└── prereg-guard-template.yml     # Copy-paste GitHub Action template for external quant research repos
+docs/
+└── FORENSIC_BENCHMARK_180_FAMILIES.md  # Full technical essay on the 180-family falsification archive
 data/
-└── deathdiag_180_anonymized.csv   # Anonymized 180-family falsification taxonomy preserving exact aggregate counts
+└── deathdiag_180_anonymized.csv        # Anonymized 180-family falsification taxonomy preserving exact aggregate counts
 examples/
-└── reproduce_falsification.py     # Offline script reproducing summary stats & dark-mode charts in assets/
+└── reproduce_falsification.py          # Offline script reproducing summary stats & dark-mode charts in assets/
 tests/
-└── test_prereg_quant.py           # Pytest suite covering tamper detection, SPA calibration, latency guards, and MC invariants
+└── test_prereg_quant.py                # Pytest suite covering ledger tamper detection, SPA, latency guards, MC invariants, AST linter & CLI
 ```
 
 ---
@@ -60,11 +67,48 @@ tests/
 pip install -e ".[dev]"
 ```
 
-For core statistical and Monte Carlo tools only (`numpy` + `scipy`):
+For core statistical, Monte Carlo, and CLI tools only (`numpy` + `scipy`):
 
 ```bash
 pip install -e .
 ```
+
+---
+
+## Anti-Leakage AST Linter & GitHub Action
+
+Catch the most common backtest lookahead, truncation, and credential leaks in CI before a strategy ever touches holdout data:
+
+| Rule | Severity | What It Catches |
+|---|---|---|
+| `SHIFT1_LATENCY_RISK` | `WARNING` | `.shift(1)` in signal/weight/return multiplication without `# latency-ok` |
+| `PNL_CLIP_TRAP` | `ERROR` | `.clip()` or `np.clip()` applied to `pnl`, `ret`, `return`, `equity`, `r_net`, or `r_gross` |
+| `EXCHANGE_CAL_MISSING_START` | `ERROR` | `exchange_calendars` `get_calendar(...)` / `.sessions_in_range()` / `.schedule()` missing explicit `start=` |
+| `HOLDOUT_DATE_LITERAL` | `WARNING` | Date literals `>= 2021-` in discovery code without `# holdout-sealed` or `confirm_lock` |
+| `SECRET_LEAK` | `ERROR` | Hardcoded API keys / tokens (`sk-`, `ghp_`, `AKIA`, Telegram bot tokens) |
+
+### CLI Quickstart
+
+```bash
+# Lint a strategy directory (exit 0 clean, exit 1 on errors — or warnings under --strict)
+prereg-quant lint strategies/ --strict
+
+# Machine-readable JSON output for CI annotations
+prereg-quant lint strategies/ --strict --json
+
+# Verify SHA-256 hash-chain and holdout lifecycle of a PreRegLedger file (JSON or JSONL)
+prereg-quant verify-ledger prereg/ledger.jsonl
+```
+
+Or run via module invocation without installing console scripts:
+
+```bash
+python -m prereg_quant.cli lint prereg_quant --strict
+```
+
+### Drop-In GitHub Action
+
+Copy [`.github/workflows/prereg-guard-template.yml`](.github/workflows/prereg-guard-template.yml) into `.github/workflows/prereg-guard.yml` in your own research repository to fail PRs automatically on leakage bugs or tampered pre-registration ledgers.
 
 ---
 
@@ -127,6 +171,8 @@ Key anti-leakage checks included in `gates.py`:
 
 ### 3. Prop-Firm Block-Bootstrap Monte Carlo (`prereg_quant.prop_mc`)
 
+Explore interactively in the browser with [EvalOS](https://kaloyan052.github.io/evalos/) or run directly in Python:
+
 ![Prop-Firm MC Drawdown vs Backtest](assets/mc_drawdown_vs_backtest.png)
 
 ```python
@@ -160,6 +206,7 @@ print(
 ```bash
 pytest tests/test_prereg_quant.py
 python examples/reproduce_falsification.py
+python -m prereg_quant.cli lint prereg_quant --strict
 ```
 
 ---

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "prereg-quant"
-version = "0.1.0"
+version = "0.2.0"
 description = "Pre-registered quantitative strategy falsification, anti-leakage gates, and prop-firm drawdown Monte Carlo simulator."
 readme = "README.md"
 license = {text = "MIT"}
@@ -19,7 +19,9 @@ keywords = [
     "hansen-spa",
     "monte-carlo",
     "pre-registration",
-    "prop-trading"
+    "prop-trading",
+    "static-analysis",
+    "ast-linter"
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -41,6 +43,9 @@ dependencies = [
 [project.optional-dependencies]
 viz = ["matplotlib>=3.7"]
 dev = ["pytest>=7.0", "matplotlib>=3.7"]
+
+[project.scripts]
+prereg-quant = "prereg_quant.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
