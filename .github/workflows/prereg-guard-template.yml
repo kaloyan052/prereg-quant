@@ -3,9 +3,10 @@
 name: PreReg Anti-Leakage Guard
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  # Uncomment push/pull_request after copying into your own research repository:
+  # push:
+  #   branches: [main]
+  # pull_request:
   workflow_dispatch:
 
 jobs:
