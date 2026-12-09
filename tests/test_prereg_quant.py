@@ -1,0 +1,408 @@
+"""Comprehensive test suite for prereg_quant (lock, gates, prop_mc, anonymized dataset)."""
+
+from __future__ import annotations
+
+import collections
+import csv
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from prereg_quant import (  # noqa: E402
+    PreRegLedger,
+    PreRegSpec,
+    PropRules,
+    canonical_json,
+    causal_latency_check,
+    clock_alignment_scan,
+    fee_per_1k_max_dd,
+    fill_shift_sensitivity,
+    hansen_spa,
+    harvey_liu_threshold,
+    lock_spec,
+    simulate_prop_lifecycle,
+    simulate_stage,
+    static_vs_dynamic_decomposition,
+    stationary_bootstrap_indices,
+)
+
+
+# --------------------------------------------------------------------------- lock & ledger tests
+
+
+def test_canonical_json_and_lock_hash_determinism() -> None:
+    d1 = {"b": [1, 2, {"y": 3.0, "x": -0.0}], "a": "alpha"}
+    d2 = {"a": "alpha", "b": [1, 2, {"x": 0.0, "y": 3.0}]}
+    assert canonical_json(d1) == canonical_json(d2)
+    assert lock_spec(d1) == lock_spec(d2)
+    with pytest.raises(ValueError):
+        canonical_json({"bad": float("nan")})
+
+
+def test_ledger_tamper_detection_and_persistence(tmp_path: Path) -> None:
+    ledger = PreRegLedger()
+    spec = PreRegSpec(
+        family_id="FAM_TEST_01",
+        hypothesis="Test hypothesis",
+        universe=["SYM_A"],
+        discovery_window=("2015-01-01", "2020-12-31"),
+        holdout_window=("2021-01-01", "2025-12-31"),  # holdout-sealed
+        cells=[{"k": 1}, {"k": 2}],
+        cost_model={"rt_bp": 2.0},
+    )
+    ledger.register_family("FAM_TEST_01", spec, timestamp_utc="2026-01-01T00:00:00Z")  # holdout-sealed
+    ledger.seal_holdout("FAM_TEST_01", "2021-01-01", "2025-12-31", "sha256:abc", timestamp_utc="2026-01-01T00:01:00Z")  # holdout-sealed
+    ledger.record_evaluation("FAM_TEST_01", "DISCOVERY", {"z1": 1.45}, timestamp_utc="2026-01-01T00:02:00Z")  # holdout-sealed
+
+    assert ledger.verify().ok is True
+
+    out_file = ledger.save(tmp_path / "ledger.jsonl")
+    raw_bytes = out_file.read_bytes()
+    assert b"\r\n" not in raw_bytes
+
+    reloaded = PreRegLedger.load(out_file)
+    assert reloaded.verify().ok is True
+
+    # Tamper payload in file and reload
+    tampered_text = raw_bytes.decode("utf-8").replace("1.45", "3.99")
+    tampered_file = tmp_path / "tampered.jsonl"
+    tampered_file.write_text(tampered_text, encoding="utf-8", newline="\n")
+    tampered = PreRegLedger.load(tampered_file)
+    ver = tampered.verify()
+    assert ver.ok is False
+    assert any("tamper" in err for err in ver.errors)
+
+
+def test_ledger_holdout_seal_unlock_audit_trail() -> None:
+    ledger = PreRegLedger()
+    ledger.register_family("FAM_H", {"cells": 3})
+
+    # Cannot record HOLDOUT result before sealing and unlocking
+    with pytest.raises(PermissionError):
+        ledger.record_evaluation("FAM_H", "HOLDOUT", {"t": 2.5})
+
+    ledger.seal_holdout("FAM_H", "2021-01-01", "2025-12-31", "sha256:data")  # holdout-sealed
+    assert ledger.is_holdout_sealed("FAM_H") is True
+    assert ledger.is_holdout_unlocked("FAM_H") is False
+
+    with pytest.raises(PermissionError):
+        ledger.record_evaluation("FAM_H", "HOLDOUT", {"t": 2.5})
+
+    ledger.unlock_holdout("FAM_H", reason="Discovery SPA z1 >= 2.0", approved_by="auditor")
+    assert ledger.is_holdout_unlocked("FAM_H") is True
+
+    # Single-use unlock: cannot unlock twice
+    with pytest.raises(ValueError):
+        ledger.unlock_holdout("FAM_H", reason="Peek again", approved_by="auditor")
+
+    ledger.record_evaluation("FAM_H", "HOLDOUT", {"t": 2.41})
+    assert ledger.verify().ok is True
+
+
+# --------------------------------------------------------------------------- gates tests
+
+
+def test_stationary_bootstrap_indices_shape_and_bounds() -> None:
+    idx = stationary_bootstrap_indices(n=100, n_reps=50, avg_block=8.0, seed=123, length=60)
+    assert idx.shape == (50, 60)
+    assert idx.min() >= 0
+    assert idx.max() < 100
+    idx2 = stationary_bootstrap_indices(n=100, n_reps=50, avg_block=8.0, seed=123, length=60)
+    assert np.array_equal(idx, idx2)
+
+
+def test_hansen_spa_null_calibration_and_planted_edge() -> None:
+    rng = np.random.default_rng(7)
+    null_mat = rng.normal(0.0, 0.01, size=(600, 12))
+    res_null = hansen_spa(null_mat, n_reps=500, avg_block=10.0, seed=7)
+    assert res_null.n_periods == 600
+    assert res_null.n_models == 12
+    assert res_null.p_consistent > 0.05
+    assert res_null.z1 < 2.0
+
+    # Plant a strong positive edge in column 3
+    edge_mat = null_mat.copy()
+    edge_mat[:, 3] += 0.0025
+    res_edge = hansen_spa(edge_mat, n_reps=500, avg_block=10.0, seed=7)
+    assert res_edge.best_idx == 3
+    assert res_edge.p_consistent < 0.01
+    assert res_edge.z1 > 2.326
+
+
+def test_harvey_liu_threshold_monotonicity() -> None:
+    t1 = harvey_liu_threshold(1, alpha=0.05, two_sided=True, method="bonferroni")
+    t100 = harvey_liu_threshold(100, alpha=0.05, two_sided=True, method="bonferroni")
+    t100_bhy = harvey_liu_threshold(100, alpha=0.05, two_sided=True, method="bhy")
+    t179_one = harvey_liu_threshold(179, alpha=0.05, two_sided=False, method="bonferroni")
+    assert t1 == pytest.approx(1.95996, abs=1e-4)
+    assert t100 > t1
+    assert t100_bhy > t100
+    assert t179_one > 3.40
+
+
+def test_clock_alignment_scan_detects_shift_and_dst_offset() -> None:
+    rng = np.random.default_rng(99)
+    ref = rng.normal(0.0, 0.01, size=1000)
+    aligned = ref + rng.normal(0.0, 0.001, size=1000)
+    res_ok = clock_alignment_scan(aligned, ref, max_lag=5, extra_lags=(-60, 60))
+    assert res_ok.passed is True
+    assert res_ok.peak_lag == 0
+    assert res_ok.margin > 0.5
+
+    # Shift CFD 1 bar relative to ref -> peak_lag != 0
+    shifted_1 = np.roll(ref, 1) + rng.normal(0.0, 0.001, size=1000)
+    res_1 = clock_alignment_scan(shifted_1, ref, max_lag=5, extra_lags=(-60, 60))
+    assert res_1.passed is False
+    assert res_1.peak_lag == 1
+
+    # Shift CFD 60 bars (1h DST offset) -> detected via extra_lags
+    shifted_60 = np.roll(ref, 60) + rng.normal(0.0, 0.001, size=1000)
+    res_60 = clock_alignment_scan(shifted_60, ref, max_lag=5, extra_lags=(-60, 60))
+    assert res_60.passed is False
+    assert res_60.peak_lag == 60
+
+
+def test_fill_shift_sensitivity_catches_fragile_fill() -> None:
+    rng = np.random.default_rng(11)
+    base_good = rng.normal(0.08, 1.0, size=500)
+    shift_good = base_good - 0.01
+    res_good = fill_shift_sensitivity(base_good, shift_good)
+    assert res_good.passed is True
+
+    shift_bad = rng.normal(-0.02, 1.0, size=500)
+    res_bad = fill_shift_sensitivity(base_good, shift_bad)
+    assert res_bad.passed is False
+
+
+def test_causal_latency_check_catches_shift1_artifact() -> None:
+    rng = np.random.default_rng(17)
+    n = 800
+    sig = rng.choice([-1.0, 1.0], size=n)
+
+    # Case 1: Only shift(1) works; shift(2) collapses to zero
+    ret_s1_only = np.zeros(n)
+    ret_s1_only[1:] = 0.003 * sig[:-1] + rng.normal(0.0, 0.01, size=n - 1)
+    res_fragile = causal_latency_check(sig, ret_s1_only, min_lag=2)
+    assert res_fragile.t_lag1 > 2.0
+    assert abs(res_fragile.t_lag2) < 1.28
+    assert res_fragile.latency_fragile is True
+    assert res_fragile.passed is False
+
+    # Case 2: Persistent multi-bar signal survives at shift(2)
+    ret_persistent = np.zeros(n)
+    ret_persistent[2:] = 0.0025 * sig[:-2] + rng.normal(0.0, 0.01, size=n - 2)
+    res_ok = causal_latency_check(sig, ret_persistent, min_lag=2)
+    assert res_ok.t_lag2 > 2.0
+    assert res_ok.latency_fragile is False
+    assert res_ok.passed is True
+
+
+def test_static_vs_dynamic_decomposition_additivity_and_dominance() -> None:
+    rng = np.random.default_rng(21)
+    n = 600
+    # Pure static long bias in a drifting market + zero-edge noise timing
+    w = 0.8 + 0.2 * rng.choice([-1.0, 1.0], size=(n, 2))
+    r = 0.001 + rng.normal(0.0, 0.01, size=(n, 2))
+    res_static = static_vs_dynamic_decomposition(w, r)
+    assert res_static.static_pnl_share + res_static.dynamic_pnl_share == pytest.approx(1.0, abs=1e-9)
+    assert res_static.static_dominated is True
+    assert res_static.passed is False
+
+    # Zero-mean dynamic timing skill
+    raw_sig = rng.choice([-1.0, 1.0], size=(n, 2))
+    raw_sig = raw_sig - raw_sig.mean(axis=0, keepdims=True)
+    r_skill = 0.002 * raw_sig + rng.normal(0.0, 0.01, size=(n, 2))
+    res_dyn = static_vs_dynamic_decomposition(raw_sig, r_skill)
+    assert abs(res_dyn.static_pnl_share) < 0.1
+    assert res_dyn.dynamic_t > 2.0
+    assert res_dyn.passed is True
+
+
+# --------------------------------------------------------------------------- prop_mc tests
+
+
+def test_prop_mc_static_vs_eod_trailing_drawdown() -> None:
+    # Deterministic sequence: +4R (+8% at 2% risk) then -6R (-12% giveback from peak, net -4%)
+    # Static floor (-10%) survives; EOD trailing floor (+8% - 10% = -2%) busts at -4%!
+    daily_r = np.array([2.0, 2.0, -3.0, -3.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    # Deterministic path with avg_block=1000? Use direct _simulate_paths_vectorized on single path
+    from prereg_quant.prop_mc import _simulate_paths_vectorized
+
+    boot = daily_r[None, :]
+    res_static = _simulate_paths_vectorized(
+        boot,
+        initial_balance=100_000.0,
+        risk_pct=0.02,
+        target_pct=0.10,
+        daily_loss_pct=0.08,
+        max_loss_pct=0.10,
+        drawdown_mode="STATIC",
+        consistency_cap=None,
+        trail_lock_at_initial=False,
+    )
+    res_eod = _simulate_paths_vectorized(
+        boot,
+        initial_balance=100_000.0,
+        risk_pct=0.02,
+        target_pct=0.10,
+        daily_loss_pct=0.08,
+        max_loss_pct=0.10,
+        drawdown_mode="EOD_TRAILING",
+        consistency_cap=None,
+        trail_lock_at_initial=False,
+    )
+    assert res_static.p_bust == 0.0
+    assert res_eod.p_bust == 1.0
+
+
+def test_prop_mc_daily_limit_and_consistency_rule() -> None:
+    from prereg_quant.prop_mc import _simulate_paths_vectorized
+
+    # Consistency rule: Day 1 earns +8% (80% of 10% target). With cap=0.50, total profit must reach 16%!
+    path = np.array([[4.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]])  # 2% risk -> +8%, +2% = +10%
+    res_uncapped = _simulate_paths_vectorized(
+        path,
+        initial_balance=100_000.0,
+        risk_pct=0.02,
+        target_pct=0.10,
+        daily_loss_pct=0.03,
+        max_loss_pct=0.10,
+        drawdown_mode="STATIC",
+        consistency_cap=None,
+        trail_lock_at_initial=False,
+    )
+    res_capped = _simulate_paths_vectorized(
+        path,
+        initial_balance=100_000.0,
+        risk_pct=0.02,
+        target_pct=0.10,
+        daily_loss_pct=0.03,
+        max_loss_pct=0.10,
+        drawdown_mode="STATIC",
+        consistency_cap=0.50,
+        trail_lock_at_initial=False,
+    )
+    assert res_uncapped.p_pass == 1.0
+    assert res_capped.p_pass == 0.0
+    assert res_capped.p_consistency_blocked == 1.0
+
+    # Daily loss limit breach: single -2R day at 2% risk = -4% < -3% daily limit -> bust
+    bust_path = np.array([[-2.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0]])
+    res_daily = _simulate_paths_vectorized(
+        bust_path,
+        initial_balance=100_000.0,
+        risk_pct=0.02,
+        target_pct=0.10,
+        daily_loss_pct=0.03,
+        max_loss_pct=0.10,
+        drawdown_mode="STATIC",
+        consistency_cap=None,
+        trail_lock_at_initial=False,
+    )
+    assert res_daily.p_bust == 1.0
+
+
+def test_prop_mc_lifecycle_asymmetric_risk_percentiles_and_fee_metric() -> None:
+    rng = np.random.default_rng(314)
+    daily_r = rng.normal(0.08, 1.0, size=500)
+    rules = PropRules(
+        initial_balance=100_000.0,
+        eval_risk_pct=0.02,
+        funded_risk_pct=0.01,
+        eval_max_loss_pct=0.10,
+        funded_max_loss_pct=0.10,
+        challenge_fee=500.0,
+    )
+    lc = simulate_prop_lifecycle(daily_r, rules, n_paths=2000, avg_block=5.0, seed=42)
+    assert lc.eval_result.dd_p95_pct >= lc.eval_result.dd_p50_pct
+    assert lc.eval_result.dd_p99_pct >= lc.eval_result.dd_p95_pct
+    assert lc.funded_result.dd_p50_pct < lc.eval_result.dd_p50_pct
+    assert lc.p_first_payout == pytest.approx(lc.p_eval_pass * lc.p_funded_given_eval)
+    assert lc.fee_per_1k_max_dd_eval == pytest.approx(50.0)
+    assert fee_per_1k_max_dd(500.0, 100_000.0, 0.05) == pytest.approx(100.0)
+
+
+# --------------------------------------------------------------------------- anonymized dataset test
+
+
+def test_deathdiag_180_anonymized_csv_exact_counts() -> None:
+    csv_path = REPO_ROOT / "data" / "deathdiag_180_anonymized.csv"
+    with csv_path.open("r", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+
+    assert len(rows) == 180
+    assert list(rows[0].keys()) == ["family_idx", "group", "mechanism_class", "death_kind", "net_stat_bucket"]
+
+    grp = collections.Counter(r["group"] for r in rows)
+    assert grp == {"audited_second_edge": 101, "baseline_variant": 12, "unaudited_miner": 67}
+
+    kinds_2nd = collections.Counter(r["death_kind"] for r in rows if r["group"] == "audited_second_edge")
+    assert kinds_2nd == {"a": 49, "a_prime": 13, "b": 8, "v": 16, "g": 15}
+
+    stat_2nd = collections.Counter(r["net_stat_bucket"] for r in rows if r["group"] == "audited_second_edge")
+    assert stat_2nd["<0.0"] + stat_2nd["0.0_to_1.28"] == 71
+    assert stat_2nd["1.28_to_2.0"] == 15
+    assert stat_2nd[">=2.0"] == 4
+    assert stat_2nd["missing"] == 11
+
+
+def test_ledger_reordering_and_prev_hash_tamper_detected() -> None:
+    ledger = PreRegLedger()
+    ledger.register_family("FAM_A", {"k": 1}, timestamp_utc="2026-01-01T00:00:00Z")  # holdout-sealed
+    ledger.seal_holdout("FAM_A", "2021-01-01", "2025-12-31", "sha256:x", timestamp_utc="2026-01-01T00:01:00Z")  # holdout-sealed
+    ledger.record_evaluation("FAM_A", "DISCOVERY", {"z1": 0.5}, timestamp_utc="2026-01-01T00:02:00Z")  # holdout-sealed
+
+    entries = list(ledger.entries)
+    swapped = PreRegLedger([entries[0], entries[2], entries[1]])
+    ver = swapped.verify()
+    assert ver.ok is False
+    assert any("seq mismatch" in e or "prev_hash mismatch" in e for e in ver.errors)
+
+
+def test_hansen_spa_input_validation() -> None:
+    with pytest.raises(ValueError):
+        hansen_spa(np.zeros((15, 3)))
+    mat = np.zeros((40, 2))
+    mat[0, 0] = np.nan
+    with pytest.raises(ValueError):
+        hansen_spa(mat)
+
+
+def test_prop_mc_trail_lock_at_initial_behavior() -> None:
+    from prereg_quant.prop_mc import _simulate_paths_vectorized
+
+    # Path goes +6R (+12%), then drops -5R (-10% -> net +2%).
+    # Without trail_lock_at_initial: EOD floor = +12% - 10% = +2% -> net +2% hits floor -> BUST.
+    # With trail_lock_at_initial: EOD floor is capped at 0% (initial balance) -> net +2% > 0% -> SURVIVES and later hits +10%.
+    path = np.array([[3.0, 3.0, -2.5, -2.5, 4.0, 4.0, 4.0, 4.0, 2.0, 0.0]])
+    res_unlocked = _simulate_paths_vectorized(
+        path,
+        initial_balance=100_000.0,
+        risk_pct=0.02,
+        target_pct=0.20,
+        daily_loss_pct=0.08,
+        max_loss_pct=0.10,
+        drawdown_mode="EOD_TRAILING",
+        consistency_cap=None,
+        trail_lock_at_initial=False,
+    )
+    res_locked = _simulate_paths_vectorized(
+        path,
+        initial_balance=100_000.0,
+        risk_pct=0.02,
+        target_pct=0.20,
+        daily_loss_pct=0.08,
+        max_loss_pct=0.10,
+        drawdown_mode="EOD_TRAILING",
+        consistency_cap=None,
+        trail_lock_at_initial=True,
+    )
+    assert res_unlocked.p_bust == 1.0
+    assert res_locked.p_bust == 0.0
+    assert res_locked.p_pass == 1.0
