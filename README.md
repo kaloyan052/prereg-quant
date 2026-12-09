@@ -2,6 +2,7 @@
 
 **Pre-registered quantitative strategy falsification, static anti-leakage AST linter, and prop-firm block-bootstrap Monte Carlo simulator.**
 
+[![CI](https://github.com/kaloyan052/prereg-quant/actions/workflows/ci.yml/badge.svg)](https://github.com/kaloyan052/prereg-quant/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
 [![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-green.svg)](pyproject.toml)
