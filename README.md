@@ -64,15 +64,19 @@ tests/
 
 ## Installation
 
+Direct 1-line install from GitHub (core statistical, Monte Carlo, AST linter & CLI):
+
+```bash
+pip install git+https://github.com/kaloyan052/prereg-quant.git
+```
+
+Or install from a local clone (with dev/test dependencies):
+
 ```bash
 pip install -e ".[dev]"
 ```
 
-For core statistical, Monte Carlo, and CLI tools only (`numpy` + `scipy`):
-
-```bash
-pip install -e .
-```
+Pre-built wheel (`.whl`) and source distribution (`.tar.gz`) binaries are attached to each [GitHub Release](https://github.com/kaloyan052/prereg-quant/releases).
 
 ---
 
