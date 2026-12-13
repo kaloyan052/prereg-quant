@@ -1,5 +1,15 @@
 """Pre-registered quantitative strategy falsification and prop-firm Monte Carlo toolkit."""
 
+from prereg_quant.death_map import (
+    DEATH_KIND_LABELS,
+    DEATH_KIND_ORDER,
+    DEFAULT_DEATH_ARCHIVE_PATH,
+    NET_STAT_BUCKET_ORDER,
+    REQUIRED_COLUMNS,
+    format_death_map_markdown,
+    load_death_archive,
+    summarize_death_map,
+)
 from prereg_quant.gates import (
     CausalLatencyResult,
     ClockAuditResult,
@@ -28,8 +38,19 @@ from prereg_quant.lock import (
     PreRegLedger,
     PreRegSpec,
     canonical_json,
+    load_ledger_flexible,
     lock_spec,
     sha256_hex,
+)
+from prereg_quant.ots import (
+    DEFAULT_OTS_CALENDARS,
+    LedgerStamp,
+    compute_ledger_head_digest,
+    load_stamp_receipt,
+    make_offline_dry_run_stamp,
+    save_stamp_receipt,
+    stamp_digest_opentimestamps,
+    verify_stamp_binding,
 )
 from prereg_quant.prop_mc import (
     DrawdownMode,
@@ -41,40 +62,57 @@ from prereg_quant.prop_mc import (
     simulate_stage,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "__version__",
     "CausalLatencyResult",
     "ClockAuditResult",
+    "DEATH_KIND_LABELS",
+    "DEATH_KIND_ORDER",
+    "DEFAULT_DEATH_ARCHIVE_PATH",
+    "DEFAULT_OTS_CALENDARS",
     "DecompositionResult",
     "DrawdownMode",
     "FillShiftResult",
     "LedgerEntry",
+    "LedgerStamp",
     "LedgerVerification",
     "LifecycleResult",
     "LintFinding",
     "LintReport",
+    "NET_STAT_BUCKET_ORDER",
     "PreRegLedger",
     "PreRegSpec",
     "PropRules",
+    "REQUIRED_COLUMNS",
     "RULE_SEVERITY",
     "SPAResult",
     "StageResult",
     "canonical_json",
     "causal_latency_check",
     "clock_alignment_scan",
+    "compute_ledger_head_digest",
     "fee_per_1k_max_dd",
     "fill_shift_sensitivity",
+    "format_death_map_markdown",
     "hansen_spa",
     "harvey_liu_threshold",
     "lint_file",
     "lint_path",
     "lint_source",
+    "load_death_archive",
+    "load_ledger_flexible",
+    "load_stamp_receipt",
     "lock_spec",
+    "make_offline_dry_run_stamp",
+    "save_stamp_receipt",
     "sha256_hex",
     "simulate_prop_lifecycle",
     "simulate_stage",
+    "stamp_digest_opentimestamps",
     "static_vs_dynamic_decomposition",
     "stationary_bootstrap_indices",
+    "summarize_death_map",
+    "verify_stamp_binding",
 ]

@@ -16,6 +16,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from prereg_quant import (  # noqa: E402
+    DEFAULT_OTS_CALENDARS,
+    LedgerStamp,
     LintFinding,
     LintReport,
     PreRegLedger,
@@ -26,18 +28,27 @@ from prereg_quant import (  # noqa: E402
     canonical_json,
     causal_latency_check,
     clock_alignment_scan,
+    compute_ledger_head_digest,
     fee_per_1k_max_dd,
     fill_shift_sensitivity,
+    format_death_map_markdown,
     hansen_spa,
     harvey_liu_threshold,
     lint_file,
     lint_path,
     lint_source,
+    load_death_archive,
+    load_stamp_receipt,
     lock_spec,
+    save_stamp_receipt,
+    sha256_hex,
     simulate_prop_lifecycle,
     simulate_stage,
+    stamp_digest_opentimestamps,
     static_vs_dynamic_decomposition,
     stationary_bootstrap_indices,
+    summarize_death_map,
+    verify_stamp_binding,
 )
 from prereg_quant.cli import main as cli_main  # noqa: E402
 
@@ -421,7 +432,7 @@ def test_prop_mc_trail_lock_at_initial_behavior() -> None:
 
 
 def test_package_version_and_linter_exports() -> None:
-    assert __version__ == "0.2.0"
+    assert __version__ == "0.3.0"
     assert set(RULE_SEVERITY) >= {
         "SHIFT1_LATENCY_RISK",
         "PNL_CLIP_TRAP",
@@ -665,4 +676,243 @@ def test_cli_verify_ledger_missing_and_malformed(tmp_path: Path, capsys: pytest.
     malformed.write_text("{not valid json\n", encoding="utf-8", newline="\n")
     rc_malformed = cli_main(["verify-ledger", str(malformed)])
     assert rc_malformed == 1
+    capsys.readouterr()
+
+
+# --------------------------------------------------------------------------- OpenTimestamps (ots) tests
+
+
+def test_ots_compute_head_digest_and_offline_stamping(tmp_path: Path) -> None:
+    ledger = PreRegLedger()
+    ledger.register_family("FAM_OTS_01", {"cells": [{"k": 10}]}, timestamp_utc="2026-01-01T00:00:00Z")  # holdout-sealed
+    ledger.seal_holdout(
+        "FAM_OTS_01",
+        "2021-01-01",
+        "2025-12-31",
+        "sha256:cafebabe",
+        timestamp_utc="2026-01-01T00:01:00Z",  # holdout-sealed
+    )
+    jsonl_path = ledger.save(tmp_path / "ots_ledger.jsonl")
+    json_path = tmp_path / "ots_ledger.json"
+    json_path.write_text(
+        json.dumps({"entries": [e.to_dict() for e in ledger.entries]}, indent=2) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    assert compute_ledger_head_digest(ledger) == ledger.head_hash
+    assert compute_ledger_head_digest(jsonl_path) == ledger.head_hash
+    assert compute_ledger_head_digest(str(json_path)) == ledger.head_hash
+    assert compute_ledger_head_digest(b"raw-bytes") == sha256_hex(b"raw-bytes")
+
+    with pytest.raises(TypeError):
+        compute_ledger_head_digest(12345)  # type: ignore[arg-type]
+
+    # Offline injectable fetcher: first calendar fails, second succeeds
+    calls: list[tuple[str, bytes, float]] = []
+
+    def fake_fetcher(url: str, digest_bytes: bytes, timeout_s: float) -> bytes:
+        calls.append((url, digest_bytes, timeout_s))
+        if len(calls) == 1:
+            raise OSError("simulated timeout on primary calendar")
+        return b"\x00OTS_MOCK_PROOF\x01" + digest_bytes[:4]
+
+    stamp = stamp_digest_opentimestamps(
+        ledger.head_hash,
+        calendars=DEFAULT_OTS_CALENDARS,
+        timeout_s=3.5,
+        fetcher=fake_fetcher,
+    )
+    assert isinstance(stamp, LedgerStamp)
+    assert len(calls) == 2
+    assert calls[1][1] == bytes.fromhex(ledger.head_hash)
+    assert stamp.digest_hex == ledger.head_hash
+    assert stamp.calendar_url == DEFAULT_OTS_CALENDARS[1]
+    assert stamp.status == "pending_bitcoin_confirmation"
+
+    receipt_path = save_stamp_receipt(stamp, tmp_path / "receipt.json")
+    assert b"\r\n" not in receipt_path.read_bytes()
+    reloaded = load_stamp_receipt(receipt_path)
+    assert reloaded == stamp
+
+    ok_ledger, msg_ledger = verify_stamp_binding(ledger, receipt_path)
+    assert ok_ledger is True
+    assert "OK:" in msg_ledger
+
+    ok_path, _ = verify_stamp_binding(jsonl_path, receipt_path)
+    assert ok_path is True
+
+    # Invalid digest rejected
+    with pytest.raises(ValueError):
+        stamp_digest_opentimestamps("not-a-sha256", fetcher=fake_fetcher)
+
+    # All calendars failing raises RuntimeError
+    def always_fail(url: str, digest_bytes: bytes, timeout_s: float) -> bytes:
+        raise OSError("offline")
+
+    with pytest.raises(RuntimeError):
+        stamp_digest_opentimestamps(ledger.head_hash, fetcher=always_fail)
+
+
+def test_ots_verify_stamp_binding_detects_tamper_mismatch_and_bad_proof(tmp_path: Path) -> None:
+    ledger = PreRegLedger()
+    ledger.register_family("FAM_OTS_02", {"cells": [{"k": 3}]}, timestamp_utc="2026-01-01T00:00:00Z")  # holdout-sealed
+    ledger.record_evaluation("FAM_OTS_02", "DISCOVERY", {"spa_z1": 1.25}, timestamp_utc="2026-01-01T00:01:00Z")  # holdout-sealed
+    ledger_path = ledger.save(tmp_path / "ledger.jsonl")
+
+    stamp = stamp_digest_opentimestamps(
+        ledger.head_hash,
+        fetcher=lambda u, d, t: b"MOCK_OTS_PROOF",
+    )
+    receipt_path = save_stamp_receipt(stamp, tmp_path / "receipt.json")
+
+    # 1. Tampered ledger content -> fails ledger integrity check
+    tampered_path = tmp_path / "tampered.jsonl"
+    tampered_path.write_text(
+        ledger_path.read_text(encoding="utf-8").replace("1.25", "4.50"),
+        encoding="utf-8",
+        newline="\n",
+    )
+    ok_tamp, msg_tamp = verify_stamp_binding(tampered_path, receipt_path)
+    assert ok_tamp is False
+    assert "integrity" in msg_tamp.lower()
+
+    # 2. Valid ledger with additional entry -> head digest mismatch
+    ledger.record_evaluation("FAM_OTS_02", "DISCOVERY", {"spa_z1": 1.30}, timestamp_utc="2026-01-01T00:02:00Z")  # holdout-sealed
+    ok_mis, msg_mis = verify_stamp_binding(ledger, receipt_path)
+    assert ok_mis is False
+    assert "mismatch" in msg_mis.lower()
+
+    # 3. Raw bytes binding works when digest matches, fails when modified
+    raw_blob = b"pre-registered-dataset-snapshot"
+    blob_stamp = stamp_digest_opentimestamps(
+        compute_ledger_head_digest(raw_blob),
+        fetcher=lambda u, d, t: b"PROOF_BLOB",
+    )
+    blob_receipt = save_stamp_receipt(blob_stamp, tmp_path / "blob_receipt.json")
+    assert verify_stamp_binding(raw_blob, blob_receipt)[0] is True
+    assert verify_stamp_binding(b"mutated-snapshot", blob_receipt)[0] is False
+
+    # 4. Empty or invalid base64 proof rejected
+    bad_proof = tmp_path / "bad_proof.json"
+    bad_data = stamp.to_dict()
+    bad_data["ots_bytes_b64"] = ""
+    bad_proof.write_text(json.dumps(bad_data) + "\n", encoding="utf-8", newline="\n")
+    ok_empty, msg_empty = verify_stamp_binding(ledger_path, bad_proof)
+    assert ok_empty is False
+    assert "proof" in msg_empty.lower()
+
+
+def test_cli_stamp_and_verify_stamp_offline_roundtrip(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    ledger = PreRegLedger()
+    ledger.register_family("FAM_CLI_OTS", {"cells": [{"k": 7}]}, timestamp_utc="2026-01-01T00:00:00Z")  # holdout-sealed
+    ledger_path = ledger.save(tmp_path / "ledger.jsonl")
+    receipt_path = tmp_path / "ledger.ots.json"
+
+    rc_stamp = cli_main(["stamp", str(ledger_path), "--out", str(receipt_path), "--offline-dry-run", "--json"])
+    assert rc_stamp == 0
+    stamp_out = json.loads(capsys.readouterr().out)
+    assert stamp_out["ok"] is True
+    assert stamp_out["receipt"]["digest_hex"] == ledger.head_hash
+    assert stamp_out["receipt"]["status"] == "offline_dry_run"
+    assert receipt_path.exists()
+
+    rc_ver = cli_main(["verify-stamp", str(ledger_path), str(receipt_path), "--json"])
+    assert rc_ver == 0
+    ver_out = json.loads(capsys.readouterr().out)
+    assert ver_out["ok"] is True
+
+    # Tampered ledger fails both stamp and verify-stamp
+    tampered_path = tmp_path / "tampered.jsonl"
+    tampered_path.write_text(
+        ledger_path.read_text(encoding="utf-8").replace("FAM_CLI_OTS", "FAM_EVIL_00"),
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert cli_main(["stamp", str(tampered_path), "--offline-dry-run"]) == 1
+    capsys.readouterr()
+
+    assert cli_main(["verify-stamp", str(tampered_path), str(receipt_path)]) == 1
+    capsys.readouterr()
+
+    assert cli_main(["stamp", str(tmp_path / "missing.jsonl"), "--offline-dry-run"]) == 2
+    capsys.readouterr()
+    assert cli_main(["verify-stamp", str(ledger_path), str(tmp_path / "missing.ots.json")]) == 2
+    capsys.readouterr()
+
+
+# --------------------------------------------------------------------------- 180-family death_map tests
+
+
+def test_death_map_exact_180_family_counts_and_null_benchmark() -> None:
+    records = load_death_archive()
+    assert len(records) == 180
+
+    summary = summarize_death_map(records)
+    assert summary["total"] == 180
+    assert summary["by_group"]["audited_second_edge"]["count"] == 101
+    assert summary["by_group"]["baseline_variant"]["count"] == 12
+    assert summary["by_group"]["unaudited_miner"]["count"] == 67
+
+    aud = summary["audited_second_edge"]
+    assert aud["n"] == 101
+    assert aud["death_kinds"] == {"a": 49, "a_prime": 13, "b": 8, "v": 16, "g": 15}
+    assert aud["zero_edge_count"] == 62
+    assert aud["zero_edge_share"] == pytest.approx(62 / 101)
+
+    nb = summary["null_benchmark"]
+    assert nb["n_measured"] == 90
+    assert nb["n_missing"] == 11
+    assert nb["observed_lt_128"] == 71
+    assert nb["observed_128_to_20"] == 15
+    assert nb["observed_ge_2"] == 4
+    assert nb["expected_ge_2_null"] == pytest.approx(90 * 0.02275013194817921, abs=1e-4)
+    assert nb["expected_128_to_20_null"] == pytest.approx(90 * 0.07752233642530574, abs=1e-4)
+    assert nb["binom_p_ge_2_greater"] == pytest.approx(0.1489, abs=1e-3)
+    assert nb["binom_p_ge_2_greater"] > 0.05
+
+    ranking = summary["mechanism_ranking"]
+    assert len(ranking) == len(summary["by_mechanism_class"])
+    counts_seq = [row["count"] for row in ranking]
+    assert counts_seq == sorted(counts_seq, reverse=True)
+    assert sum(counts_seq) == 180
+    assert ranking[0]["count"] == 13
+
+    md = format_death_map_markdown(summary)
+    assert "180 Strategy Families" in md
+    assert "Audited Second-Edge Breakdown (n = 101)" in md
+    assert "62/101" in md
+    assert "Mechanism Class Death-Cause Ranking" in md
+
+
+def test_death_map_schema_validation_and_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    bad_csv = tmp_path / "bad.csv"
+    bad_csv.write_text("family_idx,group\nFAM_1,audited_second_edge\n", encoding="utf-8", newline="\n")
+    with pytest.raises(ValueError, match="missing required column"):
+        load_death_archive(bad_csv)
+
+    # Default bundled CSV in Markdown mode
+    rc_md = cli_main(["death-map"])
+    assert rc_md == 0
+    md_out = capsys.readouterr().out
+    assert "180 Strategy Families" in md_out
+    assert "| `a` |" in md_out
+
+    # Explicit CSV path in --json mode
+    csv_path = REPO_ROOT / "data" / "deathdiag_180_anonymized.csv"
+    rc_json = cli_main(["death-map", str(csv_path), "--json"])
+    assert rc_json == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["total"] == 180
+    assert payload["audited_second_edge"]["death_kinds"] == {
+        "a": 49,
+        "a_prime": 13,
+        "b": 8,
+        "v": 16,
+        "g": 15,
+    }
+
+    # Missing CSV -> exit 2
+    rc_missing = cli_main(["death-map", str(tmp_path / "missing.csv")])
+    assert rc_missing == 2
     capsys.readouterr()

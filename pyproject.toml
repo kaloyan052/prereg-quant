@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "prereg-quant"
-version = "0.2.0"
+version = "0.3.0"
 description = "Pre-registered quantitative strategy falsification, anti-leakage gates, and prop-firm drawdown Monte Carlo simulator."
 readme = "README.md"
 license = {text = "MIT"}

@@ -5,7 +5,7 @@
 [![CI](https://github.com/kaloyan052/prereg-quant/actions/workflows/ci.yml/badge.svg)](https://github.com/kaloyan052/prereg-quant/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
-[![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-green.svg)](pyproject.toml)
+[![Version 0.3.0](https://img.shields.io/badge/version-0.3.0-green.svg)](pyproject.toml)
 
 Most quantitative backtests fail out of sample not because the statistical bar is too high, but because researchers silently mine until noise looks like alpha—via unlogged holdout peeks, timestamp/timezone mismatches, `shift(1)` zero-latency illusions, PnL clipping, static market-beta disguised as timing skill, and deterministic drawdown curves that ignore trailing prop-firm rules.
 
@@ -43,10 +43,12 @@ Key empirical takeaways:
 ```text
 prereg_quant/
 ├── lock.py      # SHA-256 spec lock, canonical JSON, append-only hash-chained PreRegLedger & holdout seal/unlock audit
+├── ots.py       # Stdlib-only Bitcoin OpenTimestamps anchoring client & cryptographic receipt binding verifier
+├── death_map.py # 180-family empirical survival/death-taxonomy diagnostic, N(0,1) null tail check & mechanism ranking
 ├── gates.py     # Stationary block bootstrap, Hansen SPA (2005), Harvey-Liu thresholds, clock scan, shift(1) vs shift(2), static/dynamic decomposition
 ├── prop_mc.py   # Block-bootstrap Evaluation + Funded-to-First-Payout simulator (STATIC & EOD_TRAILING, daily limit, consistency cap, fee/$1K max DD)
 ├── linter.py    # Stdlib-only AST + regex static anti-leakage analyzer (5 rules + syntax check)
-└── cli.py       # CLI entrypoint (`prereg-quant lint` & `prereg-quant verify-ledger`)
+└── cli.py       # CLI entrypoint (`lint`, `verify-ledger`, `stamp`, `verify-stamp`, `death-map`)
 .github/workflows/
 ├── ci.yml                        # Python 3.10 & 3.12 pytest + strict AST lint CI
 └── prereg-guard-template.yml     # Copy-paste GitHub Action template for external quant research repos
@@ -103,6 +105,16 @@ prereg-quant lint strategies/ --strict --json
 
 # Verify SHA-256 hash-chain and holdout lifecycle of a PreRegLedger file (JSON or JSONL)
 prereg-quant verify-ledger prereg/ledger.jsonl
+
+# Anchor a verified ledger head digest to Bitcoin OpenTimestamps (or test offline with --offline-dry-run)
+prereg-quant stamp prereg/ledger.jsonl --out prereg/ledger.ots.json --offline-dry-run
+
+# Verify that an on-disk ledger matches its saved OpenTimestamps receipt
+prereg-quant verify-stamp prereg/ledger.jsonl prereg/ledger.ots.json
+
+# Run the 180-family empirical death-map diagnostic (Markdown or --json)
+prereg-quant death-map
+prereg-quant death-map data/deathdiag_180_anonymized.csv --json
 ```
 
 Or run via module invocation without installing console scripts:

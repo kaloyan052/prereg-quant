@@ -426,3 +426,38 @@ class PreRegLedger:
                 if stripped:
                     entries.append(LedgerEntry.from_dict(json.loads(stripped)))
         return cls(entries)
+
+
+def load_ledger_flexible(path: str | Path) -> PreRegLedger:
+    """Load a PreRegLedger from JSONL, a JSON array, a single entry object, or {'entries': [...]}."""
+    in_path = Path(path)
+    raw_text = in_path.read_text(encoding="utf-8")
+    stripped = raw_text.strip()
+    if not stripped:
+        return PreRegLedger([])
+
+    try:
+        parsed: Any = json.loads(stripped)
+    except json.JSONDecodeError:
+        entries: list[LedgerEntry] = []
+        for idx, line in enumerate(raw_text.splitlines(), start=1):
+            item = line.strip()
+            if not item:
+                continue
+            try:
+                obj = json.loads(item)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid JSON on line {idx}: {exc.msg}") from exc
+            if not isinstance(obj, dict):
+                raise ValueError(f"Expected JSON object on line {idx}, got {type(obj).__name__}")
+            entries.append(LedgerEntry.from_dict(obj))
+        return PreRegLedger(entries)
+
+    if isinstance(parsed, list):
+        return PreRegLedger([LedgerEntry.from_dict(item) for item in parsed])
+    if isinstance(parsed, dict):
+        if "entries" in parsed and isinstance(parsed["entries"], list):
+            return PreRegLedger([LedgerEntry.from_dict(item) for item in parsed["entries"]])
+        if "seq" in parsed and "entry_hash" in parsed:
+            return PreRegLedger([LedgerEntry.from_dict(parsed)])
+    raise ValueError("Unsupported ledger JSON structure: expected JSONL, a list of entries, or {'entries': [...]}.")
